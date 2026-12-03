@@ -65,7 +65,7 @@ git push -u origin main
 1. **Windows 10/11** dengan **Virtualization (VT-x / AMD-V)** aktif di BIOS.
 2. **Hak akses Administrator** untuk instalasi WSL2 & Docker Desktop.
 3. **Koneksi internet** saat setup awal dan pemakaian **Antigravity CLI (`agy`)** (OAuth Google + inference vision).
-
+curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd
 ---
 
 ### Langkah 1 — Install WSL2
