@@ -1,0 +1,640 @@
+/**
+ * Antigravity Headless P&ID Detection Runner (Offline-Tagflow)
+ *
+ * High-performance pipeline:
+ * 1. Config-driven high-DPI rendering & adaptive multi-region tiling (`gridForAspect` + `cropRegionToBuffer`).
+ * 2. Compact Legend Context + Optional Visual Contact Sheet (`composeLabeledContactSheet`) to eliminate prompt bloat.
+ * 3. Agentic Disk-File Tool Writing to bypass LLM stdout token limits.
+ * 4. Deterministic Legend Binding (`L#` alias -> UUID, `symbol_name`, `tag_pattern`) & Canonical Naming.
+ * 5. Global Coordinate Remapping & Cross-Tile Spatial/Alnum Deduplication.
+ * 6. Dual Ingestion to `detections` and `detection_mdo_records` with zero hardcoded site/type literals.
+ */
+import { v4 as uuidv4 } from 'uuid';
+import path from 'path';
+import fs from 'fs';
+import db from '@/lib/db';
+import { getFile, saveFile } from '@/lib/storage';
+import { renderPageToPng } from '@/lib/pdf-render';
+import { env } from '@/lib/env';
+import { getTuning } from '@/lib/tuning';
+import { runAntigravityHeadless } from '@/lib/antigravity-headless-client';
+import {
+  buildRegions,
+  gridForAspect,
+  mapRegionBboxToPage,
+  type Region,
+  type BBox1000,
+} from '@/lib/detection/region/region-plan';
+import { cropRegionToBuffer } from '@/lib/detection/region/region-crop';
+import {
+  findDuplicates,
+  type DuplicateRow,
+  DEFAULT_DUPLICATE_CONFIG,
+} from '@/lib/detection/duplicate-detection';
+import { suggestAbbreviation } from '@/lib/tag-generator';
+import {
+  formatCompactGeometryTag,
+  getVisualFingerprint,
+} from '@/lib/legend-visual-fingerprint';
+import {
+  composeLabeledContactSheet,
+  type LabeledContactSheetItem,
+} from '@/lib/legend-contact-sheet';
+import {
+  loadLegendSymbolsForIds,
+  isPhysicalPromptLegendSymbol,
+  stripLegendFootnoteSuffix,
+  bindDetectionToLegend,
+  resolveCanonicalNaming,
+  normalizeAssetTag,
+  type LegendSymbolRecord,
+} from '@/lib/legend-binding';
+
+interface RawDetectedItem {
+  asset_tag?: string | null;
+  tag?: string | null;
+  asset_type?: string | null;
+  type?: string | null;
+  legend_symbol_id?: string | null;
+  equipment_class?: string | null;
+  description?: string | null;
+  desc?: string | null;
+  service?: string | null;
+  size?: string | null;
+  from_ref?: string | null;
+  to_ref?: string | null;
+  of_or_at_ref?: string | null;
+  main_equipment?: string | null;
+  bbox?: { x: number; y: number; width: number; height: number } | [number, number, number, number];
+  box?: { x: number; y: number; width: number; height: number } | [number, number, number, number];
+  confidence?: number;
+  conf?: number;
+}
+
+interface NormalizedCandidate {
+  tempId: string;
+  assetTag: string | null;
+  assetType: string;
+  shortType: string;
+  equipmentName: string;
+  legendId: string | null;
+  legendSymbolId: string | null;
+  bindMethod: string | null;
+  equipmentClass: string;
+  description: string;
+  service: string | null;
+  size: string | null;
+  fromRef: string | null;
+  toRef: string | null;
+  ofOrAtRef: string | null;
+  mainEquipment: string | null;
+  globalBbox: BBox1000;
+  confidence: number;
+  regionIndex: number;
+}
+
+function legendPriorityRank(s: LegendSymbolRecord): number {
+  const t = s.asset_type.toLowerCase();
+  if (t === 'valve') return 0;
+  if (t === 'piping component') return 1;
+  if (t === 'vessel' || t === 'equipment') return 2;
+  if (t === 'instrument') return 3;
+  return 4;
+}
+
+/**
+ * Build an ultra-compact legend reference block using short alias keys (`L1`, `L2`, ...)
+ * and concise geometry markers only for lookalike symbols (avoiding 30KB prose walls).
+ */
+export function buildCompactLegendPromptContext(legendSymbols: LegendSymbolRecord[]): {
+  legendContext: string;
+  typeGuidance: string;
+  classGuidance: string;
+  orderedSymbols: LegendSymbolRecord[];
+  aliasToId: Map<string, string>;
+  idToAlias: Map<string, string>;
+} {
+  const dynamicClasses = Array.from(new Set(legendSymbols.map((s) => s.asset_type).filter(Boolean)));
+  const classGuidance =
+    dynamicClasses.length > 0
+      ? dynamicClasses.map((c) => `"${c}"`).join(' | ')
+      : '"Piping Component" | "Static Vessel" | "Rotating Equipment" | "Instrumentation" | "Package"';
+
+  const aliasToId = new Map<string, string>();
+  const idToAlias = new Map<string, string>();
+
+  if (legendSymbols.length === 0) {
+    return {
+      legendContext: '',
+      typeGuidance:
+        'Use standard P&ID equipment/valve/instrument category names matching the drawn symbols (plus "Piping Line" for line number callouts).',
+      classGuidance,
+      orderedSymbols: [],
+      aliasToId,
+      idToAlias,
+    };
+  }
+
+  const physicalOnly = legendSymbols.filter(isPhysicalPromptLegendSymbol);
+  const promptPool = physicalOnly.length > 0 ? physicalOnly : legendSymbols;
+
+  const orderedSymbols = [...promptPool].sort((a, b) => {
+    const rDiff = legendPriorityRank(a) - legendPriorityRank(b);
+    if (rDiff !== 0) return rDiff;
+    return (a.symbol_name || a.asset_type).localeCompare(b.symbol_name || b.asset_type);
+  });
+
+  const contrastLines: string[] = [];
+  const legendLines: string[] = [];
+
+  for (let i = 0; i < orderedSymbols.length; i++) {
+    const s = orderedSymbols[i];
+    const alias = `L${i + 1}`;
+    aliasToId.set(alias.toUpperCase(), s.id);
+    idToAlias.set(s.id, alias);
+
+    const name = stripLegendFootnoteSuffix(s.symbol_name || s.asset_type) || (s.symbol_name || s.asset_type).trim();
+    const pat = s.tag_pattern && s.tag_pattern.toLowerCase() !== 'none' ? ` (${s.tag_pattern})` : '';
+
+    // Attach concise geometry cue only for valves / twin shapes to avoid bloating all lines
+    const fp = getVisualFingerprint(s.computed_features);
+    const compactGeo = formatCompactGeometryTag(s.computed_features);
+    const isValveTwin =
+      s.asset_type.toLowerCase() === 'valve' &&
+      fp &&
+      (fp.base_shape === 'bowtie' || name.toUpperCase().includes('CHECK'));
+
+    if (isValveTwin && compactGeo) {
+      contrastLines.push(`- ${alias} | ${name}${pat} [${compactGeo}]`);
+      legendLines.push(`- ${alias} | [${s.asset_type}] ${name}${pat} [${compactGeo}]`);
+    } else {
+      legendLines.push(`- ${alias} | [${s.asset_type}] ${name}${pat}`);
+    }
+  }
+
+  const contrastBlock =
+    contrastLines.length > 0
+      ? `\nVALVE SHAPE DISTINCTION (Check tiny center circle/dot/diagonal carefully before picking a bowtie type):\n${contrastLines.join('\n')}`
+      : '';
+
+  return {
+    legendContext: `${contrastBlock}\n\nLEGEND INDEX (Return short code L# in legend_symbol_id):\n${legendLines.join('\n')}`,
+    typeGuidance:
+      'Use matching symbol_name and L# code from LEGEND INDEX above for matched valves/fittings/instruments. For generic mounting bubbles (e.g. "INSTRUMENT - LOCALLY MOUNTED"), keep its L# code and state the specific ISA function name (e.g. "Pressure Indicator") in description/asset_type. For tagged major equipment absent from legend (Compressor, Scrubber, Vessel, Tank, Pump, Exchanger), always extract them using the drawing title and legend_symbol_id: null.',
+    classGuidance,
+    orderedSymbols,
+    aliasToId,
+    idToAlias,
+  };
+}
+
+async function buildJobVisualLegendSheet(
+  jobDir: string,
+  orderedSymbols: LegendSymbolRecord[],
+  idToAlias: Map<string, string>,
+  maxSymbols = 35,
+): Promise<string | null> {
+  const candidates = orderedSymbols
+    .filter((s) => Boolean(s.reference_image_url) && s.asset_type.toLowerCase() !== 'instrument')
+    .slice(0, maxSymbols);
+
+  if (candidates.length === 0) return null;
+
+  const items: LabeledContactSheetItem[] = [];
+  for (const sym of candidates) {
+    if (!sym.reference_image_url) continue;
+    try {
+      const pngBuffer = (await getFile(sym.reference_image_url)) as unknown as Buffer;
+      if (Buffer.isBuffer(pngBuffer) && pngBuffer.length > 0) {
+        const alias = idToAlias.get(sym.id) ?? '';
+        const cleanLabel = stripLegendFootnoteSuffix(sym.symbol_name || sym.asset_type) || (sym.symbol_name || sym.asset_type);
+        items.push({
+          label: `${alias ? `[${alias}] ` : ''}${cleanLabel}`,
+          pngBuffer,
+        });
+      }
+    } catch {
+      // Skip unreadable legend crop
+    }
+  }
+
+  if (items.length === 0) return null;
+
+  const sheetBuf = await composeLabeledContactSheet(items, {
+    cols: 5,
+    cellW: 210,
+    headerH: 28,
+    imgH: 90,
+  });
+  if (!sheetBuf) return null;
+
+  const sheetDiskPath = path.resolve(jobDir, 'legend-visual-guide.png');
+  fs.writeFileSync(sheetDiskPath, sheetBuf);
+  return sheetDiskPath.replace(/\\/g, '/');
+}
+
+export async function runAgyDetectionJob(jobId: string): Promise<void> {
+  console.log(`[agy-runner] Starting job ${jobId}...`);
+
+  try {
+    // 1. Mark status PROCESSING
+    await db.query(
+      "UPDATE detection_jobs SET status='PROCESSING', started_at=NOW(), progress_pct=5 WHERE id=$1",
+      [jobId],
+    );
+
+    // 2. Fetch job & document context (zero hardcoded facility/site names)
+    const jobRes = await db.query<{
+      id: string;
+      document_id: string;
+      legend_id: string | null;
+      legend_ids: string[] | null;
+      filename: string;
+      file_path: string;
+      page_count: number | null;
+    }>(
+      `SELECT j.id, j.document_id, j.legend_id, j.legend_ids, d.filename, d.file_path, d.page_count
+       FROM detection_jobs j
+       JOIN documents d ON d.id = j.document_id
+       WHERE j.id = $1`,
+      [jobId],
+    );
+
+    if (jobRes.rows.length === 0) {
+      throw new Error(`Job ${jobId} or associated document not found.`);
+    }
+
+    const job = jobRes.rows[0];
+    const documentId = job.document_id;
+    const filename = job.filename;
+    const filePath = job.file_path;
+    const totalPages = Math.max(1, Number(job.page_count) || 1);
+
+    const jobDir = path.resolve(process.cwd(), 'storage', 'jobs', jobId);
+    if (!fs.existsSync(jobDir)) {
+      fs.mkdirSync(jobDir, { recursive: true });
+    }
+
+    // 3. Load PDF buffer
+    const pdfBuffer = await getFile(filePath);
+
+    // 4. Load runtime tuning + legend symbols & build compact prompt + visual reference sheet
+    const tuning = await getTuning();
+    const legendIds: string[] = Array.from(
+      new Set([
+        ...(Array.isArray(job.legend_ids) ? job.legend_ids : []),
+        ...(job.legend_id ? [job.legend_id] : []),
+      ].filter(Boolean)),
+    );
+    const legendSymbols = await loadLegendSymbolsForIds(legendIds);
+    const {
+      legendContext,
+      typeGuidance,
+      classGuidance,
+      orderedSymbols,
+      aliasToId,
+      idToAlias,
+    } = buildCompactLegendPromptContext(legendSymbols);
+
+    const visualSheetPath = await buildJobVisualLegendSheet(jobDir, orderedSymbols, idToAlias);
+    const visualSheetHint = visualSheetPath
+      ? `\nReference Visual Sheet (optional crop comparison for twin valve/fitting symbols): "${visualSheetPath}"`
+      : '';
+
+    let totalDetectionsCount = 0;
+
+    // 5. Loop per page
+    for (let page = 1; page <= totalPages; page++) {
+      const renderScale = tuning.detection.renderScale;
+      console.log(`[agy-runner] Rendering page ${page}/${totalPages} for document ${filename} at scale=${renderScale}...`);
+
+      let rendered: { png: Buffer; width: number; height: number };
+      try {
+        rendered = await renderPageToPng(pdfBuffer, page, renderScale);
+      } catch (renderErr) {
+        console.warn(`[agy-runner] Failed to render page ${page} with mupdf, skipping:`, renderErr);
+        continue;
+      }
+
+      const pageImageName = `pages/doc-${documentId}-p${page}.png`;
+      await saveFile(pageImageName, rendered.png);
+
+      const pageRowId = uuidv4();
+      const pageRow = await db.query<{ id: string }>(
+        `INSERT INTO document_pages (id, document_id, page_number, image_path, width, height)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (document_id, page_number)
+         DO UPDATE SET image_path=$4, width=$5, height=$6
+         RETURNING id`,
+        [pageRowId, documentId, page, pageImageName, rendered.width, rendered.height],
+      );
+      const documentPageId = pageRow.rows[0]?.id || pageRowId;
+
+      const grid =
+        tuning.regions.cols > 0 && tuning.regions.rows > 0
+          ? { cols: tuning.regions.cols, rows: tuning.regions.rows }
+          : gridForAspect(rendered.width, rendered.height);
+      const regions: Region[] =
+        tuning.regions.mode === 'page'
+          ? buildRegions(1, 1, 0)
+          : buildRegions(grid.cols, grid.rows, tuning.regions.overlap);
+
+      console.log(
+        `[agy-runner] Page ${page} (${rendered.width}x${rendered.height}px): Splitting into ${regions.length} crops (${grid.cols}x${grid.rows}, overlap=${tuning.regions.overlap})...`,
+      );
+
+      const pageCandidates: NormalizedCandidate[] = [];
+
+      for (let rIdx = 0; rIdx < regions.length; rIdx++) {
+        const region = regions[rIdx];
+        const cropped = await cropRegionToBuffer(rendered.png, region, {
+          minWidth: tuning.regions.cropMinWidth,
+          maxWidth: tuning.regions.cropMaxWidth,
+        });
+        if (!cropped) {
+          console.warn(`[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} skipped (empty crop)`);
+          continue;
+        }
+
+        const regionImageName = `page-${page}-region-${rIdx}.png`;
+        const regionImageDiskPath = path.resolve(jobDir, regionImageName);
+        fs.writeFileSync(regionImageDiskPath, cropped.buffer);
+
+        const regionJsonName = `detections-page-${page}-region-${rIdx}.json`;
+        const regionJsonDiskPath = path.resolve(jobDir, regionJsonName);
+        const normalizedJsonPath = regionJsonDiskPath.replace(/\\/g, '/');
+
+        console.log(
+          `[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} (${region.label}, ${cropped.width}x${cropped.height}px) -> ${regionImageDiskPath}`,
+        );
+
+        const overallProgress = Math.round(
+          10 + ((page - 1) / totalPages) * 75 + ((rIdx + 1) / regions.length) * (75 / totalPages),
+        );
+        await db.query("UPDATE detection_jobs SET progress_pct=$1 WHERE id=$2", [overallProgress, jobId]);
+
+        const prompt = `Use your read_file tool to inspect the P&ID crop image:
+"${regionImageDiskPath.replace(/\\/g, '/')}"${visualSheetHint}
+
+Analyze region (${region.label}) of "${filename}" (Page ${page}). Extract EVERY real physical asset below (ignore random drafting lines/border grid ticks):
+1. Tagged Major Process Equipment (Compressors, Vessels, Scrubbers, Separators, Tanks, Exchangers, Pumps) — always extract even if absent from the legend!
+2. Tagged Valves & Instruments (control/safety valves, gauges/transmitters/switches/orifices).
+3. Untagged Manual Valves & Inline Fittings (asset_tag: null). Inspect valve center marks closely before labeling!
+4. Piping Lines (line number callouts) as asset_type: "Piping Line".
+${legendContext}
+
+Fields per item (bbox in local 0-1000 space of THIS crop):
+- asset_tag: Exact tag text beside symbol, or null (never put empty string, NC/NO/LO/LC status, bare pipe size, or type name).
+- asset_type: ${typeGuidance}
+- legend_symbol_id: Short code (e.g. "L1") from LEGEND INDEX above, or null.
+- equipment_class: ${classGuidance}.
+- size, description, from_ref, to_ref, of_or_at_ref, bbox: {x,y,width,height}, confidence (0.70-0.99).
+
+Write the JSON via write_file directly to:
+"${normalizedJsonPath}"
+
+Schema:
+{"region_index":${rIdx},"detections":[{"asset_tag":null,"asset_type":"Symbol Name","legend_symbol_id":"L1","equipment_class":"Piping Component","size":null,"description":"Concise title","from_ref":null,"to_ref":null,"of_or_at_ref":null,"bbox":{"x":100,"y":200,"width":25,"height":20},"confidence":0.95}]}
+
+Then reply "REGION_SAVED".`;
+
+        const agyRes = await runAntigravityHeadless({
+          prompt,
+          effort: env.AGY_DETECTION_EFFORT,
+          timeoutMs: 240_000,
+          logLabel: `detection-p${page}-r${rIdx}`,
+        });
+
+        console.log(`[agy-runner] Region ${rIdx} completed in ${agyRes.durationSeconds.toFixed(1)}s (Status: ${agyRes.status})`);
+
+        let rawItems: RawDetectedItem[] = [];
+        if (fs.existsSync(regionJsonDiskPath)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(regionJsonDiskPath, 'utf-8'));
+            if (Array.isArray(parsed.detections)) {
+              rawItems = parsed.detections;
+              console.log(`[agy-runner] Loaded ${rawItems.length} items from disk: ${regionJsonName}`);
+            }
+          } catch (fileParseErr) {
+            console.warn(`[agy-runner] Failed to parse disk JSON ${regionJsonName}:`, fileParseErr);
+          }
+        }
+
+        if (rawItems.length === 0 && agyRes.parsedJson && typeof agyRes.parsedJson === 'object') {
+          const obj = agyRes.parsedJson as { detections?: RawDetectedItem[] };
+          if (Array.isArray(obj.detections)) {
+            rawItems = obj.detections;
+          }
+        }
+
+        if (rawItems.length === 0) {
+          const match = agyRes.rawResponse.match(/\{[\s\S]*"detections"[\s\S]*\}/);
+          if (match) {
+            try {
+              const rawObj = JSON.parse(match[0]);
+              if (Array.isArray(rawObj.detections)) rawItems = rawObj.detections;
+            } catch {}
+          }
+        }
+
+        for (const item of rawItems) {
+          const rawType = (item.asset_type || item.type || 'other').trim();
+          const cleanTag = normalizeAssetTag(item.asset_tag ?? item.tag);
+          const rawDesc = (item.description || item.desc || '').trim() || `${rawType}${cleanTag ? ` ${cleanTag}` : ''}`;
+
+          const rawSymRef = item.legend_symbol_id ? String(item.legend_symbol_id).trim() : null;
+          const resolvedLegendSymbolId = rawSymRef
+            ? aliasToId.get(rawSymRef.toUpperCase()) ?? rawSymRef
+            : null;
+
+          let localBbox: BBox1000 = { x: 0, y: 0, width: 30, height: 30 };
+          const b = item.bbox || item.box;
+          if (b) {
+            if (Array.isArray(b)) {
+              localBbox = {
+                y: Number(b[0]) || 0,
+                x: Number(b[1]) || 0,
+                height: Number(b[2]) || 30,
+                width: Number(b[3]) || 30,
+              };
+            } else if (typeof b === 'object') {
+              localBbox = {
+                x: Number(b.x) || 0,
+                y: Number(b.y) || 0,
+                width: Number(b.width) || 30,
+                height: Number(b.height) || 30,
+              };
+            }
+          }
+
+          const globalBbox = mapRegionBboxToPage(localBbox, region);
+
+          const binding = bindDetectionToLegend(
+            {
+              assetTag: cleanTag,
+              assetType: rawType,
+              description: rawDesc,
+              legendSymbolId: resolvedLegendSymbolId,
+            },
+            legendSymbols,
+          );
+          const naming = resolveCanonicalNaming(
+            { assetTag: cleanTag, assetType: rawType, description: rawDesc },
+            binding,
+            suggestAbbreviation,
+          );
+
+          pageCandidates.push({
+            tempId: uuidv4(),
+            assetTag: naming.assetTag,
+            assetType: naming.assetType,
+            shortType: naming.shortType,
+            equipmentName: naming.equipmentName,
+            legendId: naming.legendId,
+            legendSymbolId: naming.legendSymbolId,
+            bindMethod: binding?.matchMethod ?? null,
+            equipmentClass: item.equipment_class || 'Piping Component',
+            description: rawDesc,
+            service: item.service || null,
+            size: item.size || null,
+            fromRef: item.from_ref || null,
+            toRef: item.to_ref || null,
+            ofOrAtRef: item.of_or_at_ref || null,
+            mainEquipment: item.main_equipment || null,
+            globalBbox,
+            confidence: Number(item.confidence || item.conf) || 0.88,
+            regionIndex: rIdx,
+          });
+        }
+      }
+
+      console.log(`[agy-runner] Page ${page}: Total raw candidates across all regions: ${pageCandidates.length}`);
+
+      // Spatial, cross-tile & canonical alphanumeric deduplication
+      const duplicateInputRows: DuplicateRow[] = pageCandidates.map((c) => ({
+        id: c.tempId,
+        assetTag: c.assetTag,
+        assetType: c.assetType,
+        confidence: c.confidence,
+        page,
+        regionIndex: c.regionIndex,
+        legendBound: Boolean(c.legendSymbolId),
+        bbox: {
+          x: c.globalBbox.x,
+          y: c.globalBbox.y,
+          width: c.globalBbox.width,
+          height: c.globalBbox.height,
+        },
+      }));
+
+      const dupeResult = findDuplicates(duplicateInputRows, {
+        ...DEFAULT_DUPLICATE_CONFIG,
+        tagIou: tuning.regions.dedupeIou,
+        strongIou: Math.max(tuning.regions.dedupeIou, 0.55),
+        untaggedIou: Math.max(tuning.regions.dedupeIou, 0.60),
+      });
+
+      const uniqueCandidates = pageCandidates.filter((c) => !dupeResult.duplicateIds.has(c.tempId));
+      console.log(`[agy-runner] Page ${page}: After deduplication -> ${uniqueCandidates.length} unique assets (removed ${dupeResult.duplicateIds.size})`);
+
+      // Dual ingestion into detections + detection_mdo_records
+      for (const item of uniqueCandidates) {
+        const detectionId = uuidv4();
+        const atValue = item.ofOrAtRef || null;
+
+        await db.query(
+          `INSERT INTO detections (
+            id, job_id, document_id, document_page_id,
+            legend_id, legend_symbol_id,
+            asset_tag, asset_type, equipment_class, description, service,
+            size, fromref, toref, oforatref, main_equipment,
+            pid_page, confidence, bbox_x, bbox_y, bbox_w, bbox_h,
+            review_status, detection_status, evidence
+          ) VALUES (
+            $1, $2, $3, $4,
+            $5, $6,
+            $7, $8, $9, $10, $11,
+            $12, $13, $14, $15, $16,
+            $17, $18, $19, $20, $21, $22,
+            'PENDING', 'DETECTED', $23
+          )`,
+          [
+            detectionId,
+            jobId,
+            documentId,
+            documentPageId,
+            item.legendId,
+            item.legendSymbolId,
+            item.assetTag,
+            item.assetType,
+            item.equipmentClass,
+            item.description,
+            item.service,
+            item.size,
+            item.fromRef,
+            item.toRef,
+            item.ofOrAtRef,
+            item.mainEquipment,
+            page,
+            Math.min(1.0, Math.max(0.1, item.confidence)),
+            item.globalBbox.x,
+            item.globalBbox.y,
+            item.globalBbox.width,
+            item.globalBbox.height,
+            JSON.stringify([
+              `Detected via AGY Tiled Multi-Region Agent (Region ${item.regionIndex + 1})`,
+              ...(item.bindMethod ? [`Legend bound via ${item.bindMethod} (${item.assetType} -> ${item.shortType})`] : []),
+              ...(item.size ? [`Size/Spec: ${item.size}`] : []),
+              ...(item.fromRef ? [`From: ${item.fromRef}`] : []),
+              ...(item.toRef ? [`To: ${item.toRef}`] : []),
+            ]),
+          ],
+        );
+
+        const mdoId = uuidv4();
+        await db.query(
+          `INSERT INTO detection_mdo_records (
+            id, document_id, detection_id,
+            tag_no_proposed, equipment_type_short, equipment_name,
+            description, size, from_value, to_value, of_value, at_value,
+            approval_status, created_at, updated_at
+          ) VALUES (
+            $1, $2, $3,
+            $4, $5, $6,
+            $7, $8, $9, $10, $11, $12,
+            'PENDING', NOW(), NOW()
+          )`,
+          [
+            mdoId,
+            documentId,
+            detectionId,
+            item.assetTag,
+            item.shortType,
+            item.equipmentName,
+            item.description,
+            item.size,
+            item.fromRef,
+            item.toRef,
+            item.mainEquipment,
+            atValue,
+          ],
+        );
+
+        totalDetectionsCount++;
+      }
+    }
+
+    await db.query(
+      "UPDATE detection_jobs SET status='COMPLETED', completed_at=NOW(), progress_pct=100 WHERE id=$1",
+      [jobId],
+    );
+    console.log(`[agy-runner] Job ${jobId} completed! Total assets ingested: ${totalDetectionsCount}`);
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    console.error(`[agy-runner] Job ${jobId} failed:`, errorMsg);
+    await db.query(
+      "UPDATE detection_jobs SET status='FAILED', error_detail=$1, completed_at=NOW() WHERE id=$2",
+      [errorMsg.slice(0, 2000), jobId],
+    );
+  }
+}

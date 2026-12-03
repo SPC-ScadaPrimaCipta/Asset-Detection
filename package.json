@@ -1,0 +1,49 @@
+{
+  "name": "offline-tagflow",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint",
+    "postinstall": "node -e \"const fs=require('fs'); if(fs.existsSync('node_modules/pdfjs-dist/build/pdf.worker.min.mjs')) fs.copyFileSync('node_modules/pdfjs-dist/build/pdf.worker.min.mjs', 'public/pdf.worker.min.mjs');\""
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
+    "@types/sharp": "^0.31.1",
+    "@types/three": "^0.186.0",
+    "@types/uuid": "^10.0.0",
+    "dotenv": "16.4.5",
+    "dxf-parser": "^1.1.2",
+    "dxf-render": "^1.7.1",
+    "dxf-viewer": "^1.0.49",
+    "exceljs": "^4.4.0",
+    "lucide-react": "^1.45.0",
+    "mupdf": "^1.28.1",
+    "next": "16.3.5",
+    "p-queue": "^8.0.1",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "4.10.38",
+    "pg": "^8.23.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "sharp": "^0.35.4",
+    "tesseract.js": "^7.0.0",
+    "three": "^0.186.1",
+    "uuid": "^14.0.2",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^20",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.3.5",
+    "tailwindcss": "^4",
+    "tsx": "^4.23.13",
+    "typescript": "^5"
+  }
+}

@@ -1,0 +1,39 @@
+-- Complete bootstrap for fresh PostgreSQL + pgvector container
+-- Executed automatically once by postgres /docker-entrypoint-initdb.d/
+
+\i /docker-sql/init.sql
+\i /docker-sql/migrate-001-detection-audits.sql
+\i /docker-sql/migrate-002-legend-symbols-status.sql
+\i /docker-sql/migrate-004-settings.sql
+\i /docker-sql/migrate-005-reference-image.sql
+\i /docker-sql/migrate-007-legend-quality-classes.sql
+\i /docker-sql/migrate-008-dxf-support.sql
+\i /docker-sql/migrate-008-legend-review.sql
+\i /docker-sql/migrate-009-dxf-layer-profiles.sql
+\i /docker-sql/migrate-009-settings-tuning.sql
+\i /docker-sql/migrate-010-detection-multi-legend.sql
+\i /docker-sql/migrate-011-valve-size.sql
+\i /docker-sql/migrate-012-multi-provider-ai.sql
+\i /docker-sql/migrate-013-openai-base-url.sql
+\i /docker-sql/migrate-auth-and-visibility.sql
+\i /docker-sql/migrate-superadmin.sql
+\i /docker-sql/migrate-builtin-standards.sql
+\i /docker-sql/migrate-company-knowledge.sql
+\i /docker-sql/migrate-knowledge-first.sql
+\i /docker-sql/migrate-detection-columns.sql
+\i /docker-sql/migrate-detection-desc.sql
+\i /docker-sql/migrate-detection-jobs-user.sql
+\i /docker-sql/migrate-dxf-pipe-relations.sql
+\i /docker-sql/migrate-mdo-records.sql
+\i /docker-sql/migrate-mdo-v3.sql
+\i /docker-sql/migrate-mdo-accenture-8cols.sql
+\i /docker-sql/migrate-dxf-quality-v2.sql
+\i /docker-sql/migrate-field-metadata.sql
+\i /docker-sql/migrate-validation-status.sql
+\i /docker-sql/migrate-unknown-review.sql
+\i /docker-sql/migrate-hybrid-review-candidates.sql
+\i /docker-sql/migrate-pgvector-training.sql
+\i /docker-sql/migrate-training-tracking.sql
+\i /docker-sql/migrate-v2-detection-extensions.sql
+\i /docker-sql/migrate-check.sql
+\i /docker-sql/seed-superadmin.sql
